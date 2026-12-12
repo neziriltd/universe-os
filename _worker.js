@@ -389,7 +389,21 @@ async function people(req, A, me, parts, save) {
   if (act === 'status') { const d = await body(req, 1e4); const err = canManage(me, u); if (err || u.id === me.id) return J(403, { error: err || 'You can’t suspend yourself.' }); u.status = d.status === 'suspended' ? 'suspended' : 'active'; if (u.status !== 'active') kill(A, id); audit(A, me, u.status === 'active' ? 're-activated' : 'suspended', u.name); await save(); return J(200, { user: pub(A, u) }); }
   const d = await body(req, 1e5); const level = d.level && LEVELS[d.level] ? d.level : u.level; const err = canManage(me, u, level !== u.level ? level : null); if (err) return J(403, { error: err }); if (u.id === me.id && level !== u.level) return J(403, { error: 'You can’t change your own access level.' });
   const before = u.level; Object.assign(u, cleanProfile(Object.assign(pub(A, u), d))); u.level = level; audit(A, me, 'changed', u.name, before !== level ? LEVEL_NAMES[before] + ' → ' + LEVEL_NAMES[level] : 'details'); await save(); return J(200, { user: pub(A, u) }); }
+/* Sentry project key for UniVerse-OS (a public key – it can only send error reports). */
+const SENTRY_DSN = 'https://2180fbbc8d07da4b8f4139ab28150c50@o4512591217688576.ingest.de.sentry.io/4512591220506704';
+/* Server errors → Sentry (EU). Only the error and the page address are sent – never request bodies, emails, passwords or codes. */
+async function sentryReport(env, req, e, app) { try {
+  const dsn = env.SENTRY_DSN || SENTRY_DSN; const m = String(dsn || '').match(/^https:\/\/([^@]+)@([^/]+)\/(\d+)$/); if (!m) return;
+  const u = new URL(req.url); if (/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return;
+  const clean = s => String(s == null ? '' : s).replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[email]').replace(/\b(token|key|secret|password|code|otp)=([^&\s"']+)/gi, '$1=[x]').slice(0, 2000);
+  const fr = String(e && e.stack || '').split('\n').map(l => { const r = l.match(/at\s+(?:(.*?)\s+\()?(.*?):(\d+):(\d+)\)?\s*$/); return r ? { function: r[1] || '?', filename: r[2], lineno: +r[3], colno: +r[4], in_app: true } : null; }).filter(Boolean).reverse().slice(-50);
+  const id = [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('');
+  const ev = { event_id: id, timestamp: Date.now() / 1000, platform: 'javascript', level: 'error', environment: 'production', tags: { app, side: 'server' }, request: { method: req.method, url: u.origin + u.pathname },
+    exception: { values: [{ type: String(e && e.name || 'Error').slice(0, 100), value: clean(e && e.message || e), stacktrace: { frames: fr } }] } };
+  await fetch('https://' + m[2] + '/api/' + m[3] + '/envelope/?sentry_key=' + m[1] + '&sentry_version=7&sentry_client=os-lite%2F1.0', { method: 'POST', body: JSON.stringify({ event_id: id }) + '\n' + JSON.stringify({ type: 'event' }) + '\n' + JSON.stringify(ev) });
+} catch (x) { /* never let reporting break the app */ } }
+
 export default { async fetch(req, env, ctx) { const url = new URL(req.url); const parts = url.pathname.split('/').filter(Boolean);
-  if (parts[0] === 'api') { try { return await api(req, env, url, parts, ctx); } catch (e) { return J(500, { error: 'Server error – ' + String(e && e.message || e).slice(0, 160) }); } }
+  if (parts[0] === 'api') { try { return await api(req, env, url, parts, ctx); } catch (e) { try { ctx && ctx.waitUntil(sentryReport(env, req, e, 'UniVerse-OS')); } catch (x) {} return J(500, { error: 'Server error – ' + String(e && e.message || e).slice(0, 160) }); } }
   if (parts[0] === 'signin' && /^(owner|admin|manager|operative)$/.test(parts[1] || '') && !parts[2]) { const r = await env.ASSETS.fetch(new Request(new URL('/', url), req)); const h = new Headers(r.headers); h.set('cache-control', 'no-cache'); return new Response(r.body, { status: 200, headers: h }); }
   const res = await env.ASSETS.fetch(req); if (url.pathname === '/' || url.pathname.endsWith('.html')) { const h = new Headers(res.headers); h.set('cache-control', 'no-cache'); return new Response(res.body, { status: res.status, headers: h }); } return res; } };
