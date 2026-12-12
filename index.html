@@ -313,7 +313,7 @@ body{background:radial-gradient(1000px 600px at 90% -10%,#2b1a6b 0%,transparent 
   }
 
   // AI translation of the whole interface into any language (cached by the app)
-  async function aiTranslateDict(code, langName){
+  let aiTranslateDict = async function(code, langName){
     const src = I18N.dict.en;
     const prompt = 'Translate the VALUES of this JSON object of app interface strings from English into '+langName+' ('+code+'). Keep keys unchanged, keep emoji, keep product names "Digital-OS", "UniVerse", "Construction-OS" unchanged. Return ONLY the JSON object, nothing else.\n\n'+JSON.stringify(src);
     const out = await askAI(prompt);
@@ -321,6 +321,15 @@ body{background:radial-gradient(1000px 600px at 90% -10%,#2b1a6b 0%,transparent 
     try{ const j = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}')+1)); return j; }catch(e){ return null; }
   }
   const LANGS = {en:'English',sq:'Shqip (Albanian)',it:'Italiano',de:'Deutsch',fr:'Français',es:'Español',pt:'Português',el:'Ελληνικά',tr:'Türkçe',ro:'Română',pl:'Polski',nl:'Nederlands',ru:'Русский',uk:'Українська',ar:'العربية',hi:'हिन्दी',ur:'اردو',bn:'বাংলা',zh:'中文',ja:'日本語',ko:'한국어',sw:'Kiswahili',sr:'Srpski',hr:'Hrvatski',bg:'Български',mk:'Македонски',hu:'Magyar',cs:'Čeština',sv:'Svenska',no:'Norsk',da:'Dansk',fi:'Suomi',he:'עברית',fa:'فارسی',id:'Bahasa Indonesia',ms:'Bahasa Melayu',th:'ไทย',vi:'Tiếng Việt',tl:'Filipino',pa:'ਪੰਜਾਬੀ',ta:'தமிழ்',am:'አማርኛ',yo:'Yorùbá',ha:'Hausa',zu:'isiZulu'};
+  /* 🌍 On the UniVerse-OS website, languages come from UniVerse-OS's own server: Claude for buttons & menus, DeepL for
+     sentences, saved once for everyone. Inside claude.ai the AI is asked directly, as before. */
+  const aiTranslateDirect = aiTranslateDict;
+  aiTranslateDict = async function(code, langName){
+    if (/(^|\.)claude\.ai$|claudeusercontent\.com$/.test(location.hostname)) return aiTranslateDirect(code, langName);
+    const src = I18N.dict.en, keys = Object.keys(src), vals = [...new Set(keys.map(k => src[k]))];
+    try { const out = {}; for (let i = 0; i < vals.length; i += 90) { const r = await fetch('/api/translate', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ lang: code, name: langName, strings: vals.slice(i, i + 90) }) });
+        if (!r.ok) return aiTranslateDirect(code, langName); Object.assign(out, (await r.json()).dict || {}); }
+      const d = {}; keys.forEach(k => { if (out[src[k]]) d[k] = out[src[k]]; }); return Object.keys(d).length ? d : null; } catch (e) { return aiTranslateDirect(code, langName); } };
   window.aiTranslateDict = aiTranslateDict; window.LANGS = LANGS;
   // settings: object persisted by the app (needs .lang, .customLangs); saveFn persists it
   async function applyLang(code, settings, saveFn){
