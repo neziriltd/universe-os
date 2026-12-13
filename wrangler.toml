@@ -1,0 +1,13 @@
+# UniVerse-OS – Cloudflare Pages settings (kept in code). Secrets (DEEPL_API_KEY, ANTHROPIC_API_KEY, SETUP_CODE…) stay in Cloudflare.
+name = "universe-os"
+pages_build_output_dir = "."
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "universe-os-db"
+database_id = "db702cbc-a726-43be-94b8-d6401c058bd8"
+
+# Cloudflare's own AI – translations and UniVerse AI without any key
+[ai]
+binding = "AI"

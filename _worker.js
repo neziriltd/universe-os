@@ -204,6 +204,12 @@ async function trRoute(req, env, db, me, about, aiPrompt, aiAsk, aiOn) {
     const left = toAi.filter(s => !(s in got)); if (left.length && dl) { try { const o2 = await deeplTr(env, lang, left, about); Object.assign(got, o2); by.deepl += Object.keys(o2).length; } catch (e) {} } }
   const ent = Object.entries(got); for (let i = 0; i < ent.length; i += 40) await db.batch(ent.slice(i, i + 40).map(([s, t]) => db.prepare('INSERT OR REPLACE INTO tr (lang, src, dst, by, at) VALUES (?, ?, ?, ?, ?)').bind(lang, s, String(t).slice(0, 800), toAi.includes(s) && !toDl.includes(s) ? 'ai' : 'deepl', Date.now())));
   return J(200, { dict: Object.assign(have, got), by }); }
+/* Cloudflare's own AI (Workers AI) – no key needed, free daily allowance. Used when no Claude key is set. */
+async function waiAsk(env, prompt) { if (!env.AI || !env.AI.run) throw new Error('No AI');
+  for (const model of ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/zai-org/glm-4.7-flash']) { try {
+    const r = await env.AI.run(model, { messages: [{ role: 'system', content: 'You are a professional software localisation translator. Reply with the JSON object only.' }, { role: 'user', content: prompt }], max_tokens: 4096 });
+    const t = r && (typeof r.response === 'string' ? r.response : r.response ? JSON.stringify(r.response) : (r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content) || ''); if (t) return t; } catch (e) {} }
+  throw new Error('AI busy'); }
 /* signed-in admin routes */
 async function adminApi(req, env, ctx, url, parts, A, me, save) { const db = env.DB; const r = parts[1];
   if (r === 'security' && req.method === 'GET') { if (rank(me) < 4) return J(403, { error: 'Only administrators can see this.' }); return J(200, Object.assign({ events: (A.sec || []).slice(0, 400) }, threats(A))); }
@@ -218,7 +224,7 @@ async function adminApi(req, env, ctx, url, parts, A, me, save) { const db = env
 async function api(req, env, url, parts, ctx) {
   const db = env.DB; if (!db) return J(500, { error: 'The database is not connected yet – in Cloudflare add a D1 binding named DB to this project (Settings → Bindings), then deploy again.' });
   await schema(db); const r = parts[1]; const A = await loadAuth(db); let dirty = false; const save = async () => { await saveAuth(db, A); };
-  if (r === 'status') return J(200, Object.assign({ setup: !Object.keys(A.users).length, needCode: true, ai: !!env.ANTHROPIC_API_KEY, edition: 'cloudflare', recovery: recReady(env, A), signup: POL(A).signup !== false && !POL(A).maint && !POL(A).lockdown }, await company(db)));
+  if (r === 'status') return J(200, Object.assign({ setup: !Object.keys(A.users).length, needCode: true, ai: !!env.ANTHROPIC_API_KEY || !!(env.AI && env.AI.run), edition: 'cloudflare', recovery: recReady(env, A), signup: POL(A).signup !== false && !POL(A).maint && !POL(A).lockdown }, await company(db)));
   if (r === 'setup' && req.method === 'POST') { if (Object.keys(A.users).length) return J(403, { error: 'Already set up.' }); const d = await body(req, 1e5);
     { const c = String(d.code || '').trim().toUpperCase(); const okC = (env.SETUP_CODE && c === String(env.SETUP_CODE).trim().toUpperCase()) || (await tokHash(c)) === SETUP_HASH || (c && (await tokHash(c)) === await kvGet(db, 'setup_hash', null)); if (!okC) return J(403, { error: 'Enter the private set-up code you were given.' }); }
     const login = loginKey(d.login); if (!/^[^\s@/]+@[^\s@/]+\.[a-z]{2,}$/i.test(login)) return J(400, { error: 'Enter your email address.' }); if (!pwOK(A, d.password)) return J(400, { error: 'Password: at least 8 characters with letters and a number.' });
@@ -367,9 +373,15 @@ async function api(req, env, url, parts, ctx) {
     if (req.method === 'DELETE') { const dp = url.searchParams.get('path'); if (!validDoc(dp) || !ownPath(me, dp)) return J(400, { error: 'Bad request' }); await db.prepare('UPDATE docs SET deleted = 1, data = NULL, updated = ? WHERE path = ?').bind(Date.now(), dp).run(); return J(200, { ok: true }); } }
   if (r === 'translate' && req.method === 'POST') return trRoute(req, env, db, me, 'Interface text from UniVerse-OS, an app for social posts, TV, learning, a marketplace and payments.',
     (name, list) => `Translate these user-interface strings from UniVerse-OS (a social, TV & entertainment, learning, marketplace and payments app) into ${name}. They are buttons, menu items, labels and short messages – use the words that apps in that language normally use. Keep emoji, placeholders and the names "UniVerse-OS", "UniVerse AI", "UniVerse" unchanged. Keep translations short like the originals. Return ONLY a JSON object mapping each original string exactly to its translation.\n\n${JSON.stringify(list)}`,
-    async prompt => { const tb = String(env.AI_TEST_BASE || ''); const base = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(tb) ? tb + '/anthropic' : 'https://api.anthropic.com';
+    async prompt => { if (!env.ANTHROPIC_API_KEY) return waiAsk(env, prompt); const tb = String(env.AI_TEST_BASE || ''); const base = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(tb) ? tb + '/anthropic' : 'https://api.anthropic.com';
       const rr = await fetch(base + '/v1/messages', { method: 'POST', headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' }, body: JSON.stringify({ model: env.AI_MODEL || 'claude-sonnet-5-5', max_tokens: 4000, messages: [{ role: 'user', content: prompt }] }) });
-      const j = await rr.json().catch(() => ({})); if (!rr.ok) throw new Error('AI ' + rr.status); return (j.content || []).filter(c => c.type === 'text').map(c => c.text).join(''); }, !!env.ANTHROPIC_API_KEY);
+      const j = await rr.json().catch(() => ({})); if (!rr.ok) throw new Error('AI ' + rr.status); return (j.content || []).filter(c => c.type === 'text').map(c => c.text).join(''); }, !!env.ANTHROPIC_API_KEY || !!(env.AI && env.AI.run));
+  if (r === 'ai' && req.method === 'POST' && !env.ANTHROPIC_API_KEY && env.AI && env.AI.run) { const b = await body(req, 2e6);
+    const msgs = (b.messages || []).slice(-20).map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: typeof m.content === 'string' ? m.content.slice(0, 60000) : (Array.isArray(m.content) ? m.content.filter(x => x && x.type === 'text').map(x => x.text).join('\n') : '') })).filter(m => m.content);
+    if (!msgs.length) return J(400, { error: 'Ask something' });
+    for (const model of ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/zai-org/glm-4.7-flash']) { try { const o = await env.AI.run(model, { messages: [{ role: 'system', content: 'You are UniVerse AI, the friendly assistant inside UniVerse-OS (social, TV, learning, marketplace and payments). Answer in the language the person writes in.' + (b.system ? '\n' + String(b.system).slice(0, 8000) : '') }].concat(msgs), max_tokens: 2048 });
+      const t = o && (typeof o.response === 'string' ? o.response : o.response ? JSON.stringify(o.response) : ''); if (t) return J(200, { text: t, by: 'workers-ai' }); } catch (e) {} }
+    return J(502, { error: 'UniVerse AI is busy – please try again in a moment.' }); }
   if (r === 'ai' && req.method === 'POST') { if (!env.ANTHROPIC_API_KEY) return J(404, { error: 'AI not configured' }); const b = await body(req, 25e6);
     const msgs = (b.messages || []).slice(-20).map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: typeof m.content === 'string' ? m.content.slice(0, 120000) : m.content }));
     if (b.images && b.images.length && msgs.length) { const last = msgs[msgs.length - 1]; const text = typeof last.content === 'string' ? last.content : ''; last.content = [...b.images.slice(0, 6).map(i => ({ type: 'image', source: { type: 'base64', media_type: i.media_type, data: i.data } })), { type: 'text', text }]; }
