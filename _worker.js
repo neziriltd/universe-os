@@ -188,6 +188,34 @@ async function deeplTr(env, lang, texts, about) { const tl = dlCode(lang); if (!
   const r = await fetch(host + '/v2/translate', { method: 'POST', headers: { authorization: 'DeepL-Auth-Key ' + env.DEEPL_API_KEY, 'content-type': 'application/json' }, body: JSON.stringify({ text: texts.map(esc), target_lang: tl, source_lang: 'EN', context: about, tag_handling: 'xml', ignore_tags: ['x'], preserve_formatting: true }) });
   if (!r.ok) throw new Error('DeepL ' + r.status); const j = await r.json(); const out = {}; (j.translations || []).forEach((t, i) => { if (t && typeof t.text === 'string' && t.text.trim()) out[texts[i]] = un(t.text); }); return out; }
 const looseObj = t => { const s = String(t || ''); const a = s.indexOf('{'), b = s.lastIndexOf('}'); if (a < 0 || b < a) return {}; try { const o = JSON.parse(s.slice(a, b + 1)); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } };
+/* ---------- 🎬 Cloudinary media (secret CLOUDINARY_URL = cloudinary://key:secret@cloud) – each member's own folder ---------- */
+function cldCfg(env) { const m = /^cloudinary:\/\/([^:]+):([^@]+)@([a-z0-9_-]+)/i.exec(String(env.CLOUDINARY_URL || '')); return m ? { key: m[1], secret: m[2], cloud: m[3] } : null; }
+async function cldSign(params, secret) { const str = Object.keys(params).filter(k => params[k] !== '' && params[k] != null).sort().map(k => k + '=' + params[k]).join('&') + secret;
+  const h = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(str)); return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join(''); }
+async function mediaRoute(r, req, env, db, me) { const C = cldCfg(env);
+  await db.prepare('CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, uid TEXT NOT NULL, pid TEXT NOT NULL, kind TEXT, name TEXT, bytes INTEGER, w INTEGER, h INTEGER, dur REAL, at INTEGER)').run();
+  const folder = 'universe-os/users/' + me.id;
+  if (r === 'media/config') return J(200, { on: !!C, cloud: C ? C.cloud : '', maxVideo: 104857600, maxImage: 10485760 });
+  if (!C) return J(503, { error: 'Cloud video isn’t switched on yet – videos stay on this device.', code: 'media_off' });
+  if (r === 'media/sign' && req.method === 'POST') { const d = await body(req, 2e3); const kind = d.kind === 'image' ? 'image' : 'video';
+    const n = await db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b FROM media WHERE uid = ?').bind(me.id).first();
+    if (n.n >= 300 || n.b >= 2e9) return J(413, { error: 'Your channel is full – delete some videos first.' });
+    const params = { allowed_formats: kind === 'video' ? 'mp4,mov,webm,m4v,3gp,mkv' : 'jpg,jpeg,png,webp,heic,gif', folder, timestamp: Math.floor(Date.now() / 1000) };
+    return J(200, { cloud: C.cloud, api_key: C.key, kind, params, signature: await cldSign(params, C.secret) }); }
+  if (r === 'media/save' && req.method === 'POST') { const d = await body(req, 4e3); const pid = String(d.public_id || '');
+    if (!pid.startsWith(folder + '/') || pid.length > 200 || /[^a-zA-Z0-9_\/-]/.test(pid)) return J(400, { error: 'Not your upload' });
+    const id = 'm' + crypto.randomUUID().replace(/-/g, '').slice(0, 14); const num = x => (Number.isFinite(+x) ? +x : 0);
+    await db.prepare('INSERT INTO media (id, uid, pid, kind, name, bytes, w, h, dur, at) VALUES (?,?,?,?,?,?,?,?,?,?)').bind(id, me.id, pid, d.kind === 'image' ? 'image' : 'video', String(d.name || 'Video').slice(0, 120), num(d.bytes), num(d.width), num(d.height), num(d.duration), Date.now()).run();
+    return J(200, { id }); }
+  if (r === 'media/list') { const q = await db.prepare('SELECT id, pid, kind, name, bytes, w, h, dur, at FROM media WHERE uid = ? ORDER BY at DESC LIMIT 300').bind(me.id).all();
+    return J(200, { cloud: C.cloud, items: q.results || [] }); }
+  if (r === 'media/delete' && req.method === 'POST') { const d = await body(req, 1e3); const row = await db.prepare('SELECT pid, kind FROM media WHERE id = ? AND uid = ?').bind(String(d.id || ''), me.id).first();
+    if (!row) return J(404, { error: 'Not found' });
+    const params = { public_id: row.pid, invalidate: 'true', timestamp: Math.floor(Date.now() / 1000) }; const f = new FormData();
+    for (const [k, v] of Object.entries(params)) f.append(k, String(v)); f.append('api_key', C.key); f.append('signature', await cldSign(params, C.secret));
+    try { await fetch('https://api.cloudinary.com/v1_1/' + C.cloud + '/' + row.kind + '/destroy', { method: 'POST', body: f }); } catch (e) {}
+    await db.prepare('DELETE FROM media WHERE id = ? AND uid = ?').bind(String(d.id), me.id).run(); return J(200, { ok: true }); }
+  return J(404, { error: 'Not found' }); }
 async function trRoute(req, env, db, me, about, aiPrompt, aiAsk, aiOn) {
   const d = await body(req, 3e5); const lang = String(d.lang || '').slice(0, 12); const name = String(d.name || lang).replace(/[^\p{L}\p{M} ()'-]/gu, '').slice(0, 60) || lang;
   if (!/^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?$/.test(lang) || lang === 'en') return J(400, { error: 'Choose a language' });
@@ -371,6 +399,7 @@ async function api(req, env, url, parts, ctx) {
   if (r === 'doc') { if (rank(me) < 1) return J(403, { error: 'Not allowed', code: 'permission-denied' });
     if (req.method === 'POST') { const d = await body(req, 8e6); if (!validDoc(d.path) || !ownPath(me, d.path) || typeof d.data !== 'object' || !d.data) return J(400, { error: 'Bad request' }); let data = d.data; if (d.merge) { const cur = await db.prepare('SELECT data FROM docs WHERE path = ? AND deleted = 0').bind(d.path).first(); if (cur) data = Object.assign(JSON.parse(cur.data), d.data); } await putDoc(db, d.path, data); return J(200, { ok: true }); }
     if (req.method === 'DELETE') { const dp = url.searchParams.get('path'); if (!validDoc(dp) || !ownPath(me, dp)) return J(400, { error: 'Bad request' }); await db.prepare('UPDATE docs SET deleted = 1, data = NULL, updated = ? WHERE path = ?').bind(Date.now(), dp).run(); return J(200, { ok: true }); } }
+  if (r === 'media') return mediaRoute('media/' + (parts[2] || ''), req, env, db, me);
   if (r === 'translate' && req.method === 'POST') return trRoute(req, env, db, me, 'Interface text from UniVerse-OS, an app for social posts, TV, learning, a marketplace and payments.',
     (name, list) => `Translate these user-interface strings from UniVerse-OS (a social, TV & entertainment, learning, marketplace and payments app) into ${name}. They are buttons, menu items, labels and short messages – use the words that apps in that language normally use. Keep emoji, placeholders and the names "UniVerse-OS", "UniVerse AI", "UniVerse" unchanged. Keep translations short like the originals. Return ONLY a JSON object mapping each original string exactly to its translation.\n\n${JSON.stringify(list)}`,
     async prompt => { if (!env.ANTHROPIC_API_KEY) return waiAsk(env, prompt); const tb = String(env.AI_TEST_BASE || ''); const base = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(tb) ? tb + '/anthropic' : 'https://api.anthropic.com';
